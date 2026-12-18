@@ -8,27 +8,20 @@
 #     make help      # todos os comandos
 #
 # Ficheiros opcionais, incluídos automaticamente pelo Makefile:
+#   docker-compose.db.yml          o PostgreSQL deste ambiente (sempre, excepto
+#                                  com DB_HOST no .env = Postgres de outro sítio)
 #   docker-compose.pg-tuning.yml   quando PG_TUNING=1 no .env
+#   docker-compose.db-port.yml     quando POSTGRES_PORT no .env
 #   docker-compose.enterprise.yml  quando ENTERPRISE_DIR definido no .env
+#   docker-compose.network.yml     quando DOCKER_NETWORK no .env (rede partilhada)
+#   docker-compose.db-network.yml  idem, para o Postgres deste ambiente
+#   docker-compose.prod.yml        quando ENVIRONMENT=prod no .env
+#
+# Variáveis calculadas pelo Makefile (não vêm do .env): ODOO_IMAGE, DB_HOST_EFF,
+# DB_PORT_EFF, DB_ALIAS, ODOO_ALIAS, BIND_ADDRESS (com valor por omissão).
 # ═════════════════════════════════════════════════════════════════════
 
 services:
-  db:
-    # postgres + extensão pgvector (inofensiva em Community, necessária p/ IA)
-    image: pgvector/pgvector:pg${POSTGRES_VERSION:?define POSTGRES_VERSION no .env — corre `make init`}
-    environment:
-      POSTGRES_USER: ${POSTGRES_USER:?define POSTGRES_USER no .env}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?define POSTGRES_PASSWORD no .env}
-      POSTGRES_DB: postgres
-    volumes:
-      - pgdata:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -q"]
-      interval: 2s
-      timeout: 3s
-      retries: 30
-    restart: unless-stopped
-
   odoo:
     build:
       context: .
@@ -55,9 +48,16 @@ services:
       --database ${ODOO_DB:?define ODOO_DB no .env}
       --db-filter=^${ODOO_DB}$$
     environment:
-      HOST: db
+      # Postgres deste ambiente (alias único na rede do projecto) ou o de
+      # outro sítio (DB_HOST no .env) — calculado pelo Makefile
+      HOST: ${DB_HOST_EFF:?corre via make (make up)}
+      PORT: ${DB_PORT_EFF:-5432}
       USER: ${POSTGRES_USER}
       PASSWORD: ${POSTGRES_PASSWORD}
+    # permite usar DB_HOST=host.docker.internal (Postgres instalado na própria
+    # máquina) também em Linux, onde esse nome não existe por omissão
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       # módulos custom: pasta addons/ do repo, editada no host e vista no container
       - ./addons:/mnt/extra-addons
@@ -66,23 +66,20 @@ services:
       - ./repos:/mnt/repos
       # pastas de addons FORA do setup (ADDONS_PATHS no .env) são montadas em
       # /mnt/addons/<nome> pelo override gerado config/docker-compose.addons.yml
-      # odoo.conf gerado pelo make a partir do .env
+      # odoo.conf gerado pelo make a partir do .env (+ config/odoo.local.conf)
       - ./config:/etc/odoo:ro
       # utilitário interno de backup/restore (usado pelo Makefile)
       - ./scripts:/mnt/scripts:ro
       # filestore + sessões persistem neste volume
       - odoo-data:/var/lib/odoo
     ports:
-      - "${ODOO_PORT:?define ODOO_PORT no .env}:8069"
+      # BIND_ADDRESS=127.0.0.1 → só acessível na própria máquina; 0.0.0.0 → na rede
+      - "${BIND_ADDRESS:-0.0.0.0}:${ODOO_PORT:?define ODOO_PORT no .env}:8069"
       # a porta do debugpy só é publicada pelo `make debug` (docker-compose.debug.yml),
       # para dois ambientes na mesma máquina não colidirem em :5678
-    depends_on:
-      db:
-        condition: service_healthy
     restart: unless-stopped
 
 # sem `name:` fixo — o Makefile passa `-p odoo-<versão>`, por isso cada
 # versão do Odoo tem containers e volumes próprios (ambientes isolados)
 volumes:
-  pgdata:
   odoo-data:

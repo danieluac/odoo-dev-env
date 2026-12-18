@@ -1,7 +1,8 @@
 # Incluído automaticamente pelo Makefile quando POSTGRES_PORT está definido no
 # .env: publica o PostgreSQL na máquina (DBeaver, pgAdmin, psql local…).
 # Sem POSTGRES_PORT a base de dados só é alcançável dentro da rede Docker.
+# BIND_ADDRESS=127.0.0.1 → só a própria máquina chega a esta porta.
 services:
   db:
     ports:
-      - "${POSTGRES_PORT}:5432"
+      - "${BIND_ADDRESS:-0.0.0.0}:${POSTGRES_PORT}:5432"

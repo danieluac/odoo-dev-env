@@ -51,6 +51,28 @@ ODOO_PORT        = $(call env,ODOO_PORT)
 PGUSER           = $(call env,POSTGRES_USER)
 ENTERPRISE_DIR   = $(call env,ENTERPRISE_DIR)
 
+# ── Produção, portas e rede (README §4, §8 e §12) ────────────────────
+# ENVIRONMENT=prod → odoo.conf de produção (workers, list_db desligado,
+# limites, porta gevent), sem modo dev, depuração nem actualização
+# automática, e recusa de passwords de fábrica. Vazio ou "dev" = desenvolvimento.
+ENVIRONMENT  = $(or $(call env,ENVIRONMENT),dev)
+PROD         = $(filter prod,$(ENVIRONMENT))
+# IP onde as portas ficam publicadas na máquina: 127.0.0.1 = só a própria
+# máquina; 0.0.0.0 = toda a rede (o comportamento antigo, se a variável faltar)
+BIND_ADDRESS = $(or $(call env,BIND_ADDRESS),0.0.0.0)
+# rede Docker partilhada com outros ambientes/containers (criada se não existir)
+DOCKER_NETWORK = $(call env,DOCKER_NETWORK)
+# Postgres: vazio = o deste ambiente (serviço db); preenchido = o de outro
+# sítio (outro ambiente na rede partilhada, outra máquina, ou o próprio host)
+DB_EXTERNAL  = $(call env,DB_HOST)
+DB_PORT      = $(or $(call env,DB_PORT),5432)
+# produção: workers (vazio = 2 × CPUs + 1, a regra da Odoo) e porta do websocket
+ODOO_WORKERS     = $(or $(call env,ODOO_WORKERS),$(shell n=$$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null || echo 1); echo $$((n * 2 + 1))))
+ODOO_GEVENT_PORT = $(or $(call env,ODOO_GEVENT_PORT),8072)
+# proxy_mode: confiar nos cabeçalhos X-Forwarded-* de um proxy/túnel HTTPS.
+# Ligado por omissão (ODOO_PROXY_MODE=0 desliga); em produção sempre ligado.
+ODOO_PROXY_MODE  = $(if $(PROD),True,$(if $(filter 0,$(call env,ODOO_PROXY_MODE)),False,True))
+
 # ── Imagem base (BASE_IMAGE no .env) ─────────────────────────────────
 # A fase "base" do Dockerfile é publicada no GHCR a cada release, uma por
 # versão do Odoo. Por omissão o build local parte dela (rápido) e só
@@ -159,7 +181,10 @@ IN         ?=
 # lib-add/lib-rm: biblioteca(s) Python, separadas por vírgula (ex.: requests,pkg==1.2)
 PKG        ?=
 FILESTORE  ?= 1
-NEUTRALIZE ?= 1
+# restore: neutralizar crons/email (1) ou não (0); por omissão 1 em dev, 0 em
+# produção (repor um backup de produção em produção não pode desligar nada)
+NEUTRALIZE ?=
+NEUTRALIZE_EFF = $(or $(NEUTRALIZE),$(if $(PROD),0,1))
 # migração: TO=<versão destino>, FROM=<versão origem> (default: a do .env)
 TO         ?=
 FROM       ?=
@@ -186,18 +211,45 @@ PROJECT  = odoo-$(subst .,-,$(ODOO_VERSION))$(if $(INSTANCE),-$(INSTANCE),)
 # não podem partilhar a etiqueta, senão o restart/install/debug de um usava
 # a imagem construída pelo outro.
 ODOO_IMAGE = odoo-custom:$(ODOO_VERSION)$(if $(INSTANCE),-$(INSTANCE),)
+# nomes únicos na rede (o do projecto + -db): o Odoo liga-se ao Postgres por
+# DB_ALIAS e não por "db", que numa rede partilhada podia ser o de outro ambiente
+DB_ALIAS    = $(PROJECT)-db
+ODOO_ALIAS  = $(PROJECT)
+DB_HOST_EFF = $(or $(DB_EXTERNAL),$(DB_ALIAS))
+DB_PORT_EFF = $(if $(DB_EXTERNAL),$(DB_PORT),5432)
 COMPOSE_FILES = -f $(ROOT_DIR)/docker-compose.yml \
-  $(if $(filter 1,$(call env,PG_TUNING)),-f $(ROOT_DIR)/docker-compose.pg-tuning.yml,) \
+  $(if $(DB_EXTERNAL),,-f $(ROOT_DIR)/docker-compose.db.yml) \
+  $(if $(DB_EXTERNAL),,$(if $(filter 1,$(call env,PG_TUNING)),-f $(ROOT_DIR)/docker-compose.pg-tuning.yml,)) \
   $(if $(ENTERPRISE_DIR),-f $(ROOT_DIR)/docker-compose.enterprise.yml,) \
-  $(if $(call env,POSTGRES_PORT),-f $(ROOT_DIR)/docker-compose.db-port.yml,) \
+  $(if $(DB_EXTERNAL),,$(if $(call env,POSTGRES_PORT),-f $(ROOT_DIR)/docker-compose.db-port.yml,)) \
+  $(if $(DOCKER_NETWORK),-f $(ROOT_DIR)/docker-compose.network.yml $(if $(DB_EXTERNAL),,-f $(ROOT_DIR)/docker-compose.db-network.yml),) \
+  $(if $(PROD),-f $(ROOT_DIR)/docker-compose.prod.yml,) \
   $(if $(ADDONS_PATHS),-f $(ADDONS_COMPOSE),)
-# ODOO_VERSION/POSTGRES_VERSION/ODOO_IMAGE passados no ambiente: o compose lê
-# o .env, mas uma variável de ambiente tem precedência — assim o override
-# interno _V, o PostgreSQL derivado da versão e a etiqueta da imagem chegam
-# ao compose.
-COMPOSE  = ODOO_VERSION=$(ODOO_VERSION) POSTGRES_VERSION=$(POSTGRES_VERSION) ODOO_IMAGE=$(ODOO_IMAGE) docker compose --project-directory $(ROOT_DIR) -p $(PROJECT) $(COMPOSE_FILES)
-EXEC_DB  = $(COMPOSE) exec -T db
-PSQL     = $(EXEC_DB) psql -U $(PGUSER)
+# Variáveis calculadas passadas no ambiente: o compose lê o .env, mas uma
+# variável de ambiente tem precedência — assim o override interno _V, o
+# PostgreSQL derivado da versão, a etiqueta da imagem, os nomes na rede e os
+# valores por omissão chegam ao compose. Em produção o modo dev fica desligado.
+COMPOSE_ENV = ODOO_VERSION=$(ODOO_VERSION) POSTGRES_VERSION=$(POSTGRES_VERSION) ODOO_IMAGE=$(ODOO_IMAGE) \
+  BIND_ADDRESS=$(BIND_ADDRESS) DB_HOST_EFF=$(DB_HOST_EFF) DB_PORT_EFF=$(DB_PORT_EFF) \
+  DB_ALIAS=$(DB_ALIAS) ODOO_ALIAS=$(ODOO_ALIAS) ODOO_GEVENT_PORT=$(ODOO_GEVENT_PORT) \
+  $(if $(PROD),ODOO_DEV=none,)
+COMPOSE  = $(COMPOSE_ENV) docker compose --project-directory $(ROOT_DIR) -p $(PROJECT) $(COMPOSE_FILES)
+# Acesso ao Postgres: exec no container db deste ambiente ou, com DB_HOST, um
+# container descartável com o cliente da mesma versão (POSTGRES_VERSION), na
+# rede partilhada. A password segue por variável de ambiente, fora do argv.
+DB_CLIENT   = PGPASSWORD='$(call env,POSTGRES_PASSWORD)' docker run --rm $(1) \
+  $(if $(DOCKER_NETWORK),--network $(DOCKER_NETWORK),) --add-host host.docker.internal:host-gateway \
+  -e PGHOST=$(DB_EXTERNAL) -e PGPORT=$(DB_PORT) -e PGPASSWORD pgvector/pgvector:pg$(POSTGRES_VERSION)
+EXEC_DB     = $(if $(DB_EXTERNAL),$(call DB_CLIENT,-i),$(COMPOSE) exec -T db)
+EXEC_DB_TTY = $(if $(DB_EXTERNAL),$(call DB_CLIENT,-it),$(COMPOSE) exec db)
+PSQL        = $(EXEC_DB) psql -U $(PGUSER)
+# Garantir o Postgres disponível antes de mexer na BD: arrancar o deste
+# ambiente, ou esperar (até 30 s) pelo de outro sítio.
+DB_START_LOCAL = $(COMPOSE) up -d --wait db
+DB_START_EXT   = $(EXEC_DB) sh -c 'for i in $$(seq 30); do pg_isready -q -U $(PGUSER) && exit 0; sleep 1; done; exit 1' \
+  || { printf "$(C_RED)✗ o Postgres em $(DB_EXTERNAL):$(DB_PORT) não responde$(C_RESET) $(C_DIM)(DB_HOST/DB_PORT/DOCKER_NETWORK no .env; o ambiente que o serve tem de estar a correr)$(C_RESET)\n"; exit 1; }
+DB_START       = $(if $(DB_EXTERNAL),$(DB_START_EXT),$(DB_START_LOCAL))
+DB_START_QUIET = $(if $(DB_EXTERNAL),$(DB_START_EXT),$(DB_START_LOCAL) >/dev/null 2>&1 || $(DB_START_LOCAL))
 # one-off: container descartável do serviço odoo (não mexe no servidor)
 RUN_ODOO = $(COMPOSE) run --rm -T --no-deps odoo
 
@@ -234,6 +286,8 @@ help:  ## Mostra esta ajuda
 	@printf "  make watch MODULE=minha_app            # actualiza o módulo a cada alteração (permanente: AUTO_UPDATE no .env)\n"
 	@printf "  make lib-add PKG=requests MODULE=x     # biblioteca Python no requirements.txt do módulo x, já instalada (lib-rm, lib-ls)\n"
 	@printf "\n$(C_DIM)Configuração (versão do Odoo, porta, credenciais, pastas de addons…): edita o .env e corre make up$(C_RESET)\n"
+	@printf "$(C_DIM)Produção: ENVIRONMENT=prod no .env · portas só nesta máquina: BIND_ADDRESS=127.0.0.1 · Postgres partilhado: DOCKER_NETWORK + DB_HOST$(C_RESET)\n"
+	@printf "$(C_DIM)Opções do odoo.conf fixadas à mão: config/odoo.local.conf (nunca é sobrescrito)$(C_RESET)\n"
 
 # ═════════════════════════════════════════════════════════════════════
 # Pré-requisitos e ficheiros gerados
@@ -243,6 +297,13 @@ guard:
 	@command -v docker >/dev/null 2>&1 || { printf "$(C_RED)✗ Docker não está instalado$(C_RESET) — instala em https://docs.docker.com/get-docker/\n"; exit 1; }
 	docker info >/dev/null 2>&1 || { printf "$(C_RED)✗ o Docker não está a correr$(C_RESET) — abre o Docker Desktop (ou: sudo systemctl start docker)\n"; exit 1; }
 	docker compose version >/dev/null 2>&1 || { printf "$(C_RED)✗ falta o Docker Compose v2$(C_RESET) — vem incluído no Docker Desktop / plugin docker-compose-v2\n"; exit 1; }
+	# rede partilhada (DOCKER_NETWORK): o compose exige que exista — cria-a na 1ª vez
+	net="$(DOCKER_NETWORK)"
+	if [ -n "$$net" ] && ! docker network inspect "$$net" >/dev/null 2>&1; then
+		echo "$$net" | grep -qE '^[A-Za-z0-9][A-Za-z0-9_.-]*$$' || { printf "$(C_RED)✗ DOCKER_NETWORK inválido no .env ('$$net'): letras, dígitos, _ . e -$(C_RESET)\n"; exit 1; }
+		docker network create "$$net" >/dev/null
+		printf "$(C_GREEN)✓ rede Docker $$net criada$(C_RESET) $(C_DIM)(partilhada: outros ambientes com o mesmo DOCKER_NETWORK ligam-se a ela)$(C_RESET)\n"
+	fi
 
 .PHONY: init
 init:  ## Cria o .env (a partir do .env.example) e as pastas — idempotente
@@ -274,6 +335,11 @@ init:  ## Cria o .env (a partir do .env.example) e as pastas — idempotente
 		$(MAKE) --no-print-directory _set-env KEY=ODOO_VERSION VAL="$$v"
 	fi
 	mkdir -p $(ROOT_DIR)/addons $(ROOT_DIR)/config $(ROOT_DIR)/backups $(ROOT_DIR)/repos
+	# as opções do odoo.conf que o utilizador fixa à mão: criado uma vez, com
+	# exemplos comentados, e nunca mais tocado pelo make
+	if [ ! -f $(ODOO_LOCAL_CONF) ]; then
+		echo "$$ODOO_LOCAL_CONF_TEMPLATE" > $(ODOO_LOCAL_CONF)
+	fi
 	# override de compose com as pastas ADDONS_PATHS (gerado aqui, no init, para
 	# que TODOS os comandos — down, status, logs… — vejam os mesmos mounts)
 	if [ -n "$(ADDONS_PATHS)" ]; then
@@ -339,6 +405,28 @@ check-env: init
 	echo "$$inst" | grep -qE '^[a-z0-9_-]*$$' || { printf "$(C_RED)✗ INSTANCE inválido no .env ('$$inst'): usa só minúsculas, dígitos, - e _$(C_RESET)\n"; exit 1; }
 	echo "$(ODOO_DEMO)" | grep -qE '^[01]?$$' || { printf "$(C_RED)✗ ODOO_DEMO inválido no .env ('$(ODOO_DEMO)'): usa 0 ou 1$(C_RESET)\n"; exit 1; }
 	echo "$(AUTO_UPDATE)" | grep -qE '^([a-z0-9_]+(,[a-z0-9_]+)*)?$$' || { printf "$(C_RED)✗ AUTO_UPDATE inválido no .env ('$(AUTO_UPDATE)'): nomes de módulos separados por vírgula, sem espaços$(C_RESET)\n"; exit 1; }
+	# produção, portas e rede
+	echo "$(call env,ENVIRONMENT)" | grep -qE '^(dev|prod)?$$' || { printf "$(C_RED)✗ ENVIRONMENT inválido no .env ('$(call env,ENVIRONMENT)'): usa dev ou prod$(C_RESET)\n"; exit 1; }
+	echo "$(BIND_ADDRESS)" | grep -qE '^([0-9]{1,3}\.){3}[0-9]{1,3}$$' || { printf "$(C_RED)✗ BIND_ADDRESS inválido no .env ('$(BIND_ADDRESS)'): um IPv4, ex.: 127.0.0.1 (só esta máquina) ou 0.0.0.0 (toda a rede)$(C_RESET)\n"; exit 1; }
+	echo "$(DOCKER_NETWORK)" | grep -qE '^([A-Za-z0-9][A-Za-z0-9_.-]*)?$$' || { printf "$(C_RED)✗ DOCKER_NETWORK inválido no .env ('$(DOCKER_NETWORK)'): letras, dígitos, _ . e -$(C_RESET)\n"; exit 1; }
+	echo "$(DB_EXTERNAL)" | grep -qE '^[A-Za-z0-9._-]*$$' || { printf "$(C_RED)✗ DB_HOST inválido no .env ('$(DB_EXTERNAL)'): um nome ou IP, sem espaços$(C_RESET)\n"; exit 1; }
+	for p in "DB_PORT=$(DB_PORT)" "ODOO_GEVENT_PORT=$(ODOO_GEVENT_PORT)" "ODOO_WORKERS=$(ODOO_WORKERS)"; do
+		echo "$${p#*=}" | grep -qE '^[0-9]+$$' || { printf "$(C_RED)✗ $${p%%=*} inválido no .env ('$${p#*=}'): só números$(C_RESET)\n"; exit 1; }
+	done
+	echo "$(call env,ODOO_PROXY_MODE)" | grep -qE '^[01]?$$' || { printf "$(C_RED)✗ ODOO_PROXY_MODE inválido no .env: usa 0 ou 1$(C_RESET)\n"; exit 1; }
+	if [ -n "$(PROD)" ]; then
+		bad=0
+		[ "$(call env,ADMIN_PASSWD)" != "admin" ] || { printf "$(C_RED)✗ produção: ADMIN_PASSWD ainda é a de fábrica (admin) — define uma password forte no .env$(C_RESET)\n"; bad=1; }
+		[ "$(call env,POSTGRES_PASSWORD)" != "odoo" ] || { printf "$(C_RED)✗ produção: POSTGRES_PASSWORD ainda é a de fábrica (odoo) — define uma password forte no .env$(C_RESET) $(C_DIM)(num Postgres já criado, muda-a também lá: make psql → ALTER USER …)$(C_RESET)\n"; bad=1; }
+		[ "$(ODOO_DEMO)" != "1" ] || { printf "$(C_RED)✗ produção: ODOO_DEMO=1 criaria BDs com dados de demonstração — põe ODOO_DEMO=0$(C_RESET)\n"; bad=1; }
+		if [ -z "$(DB_EXTERNAL)" ] && [ "$(call env,PG_TUNING)" = "1" ]; then
+			printf "$(C_RED)✗ produção: PG_TUNING=1 desliga o fsync do PostgreSQL (perda de dados num crash) — põe PG_TUNING=0$(C_RESET)\n"; bad=1
+		fi
+		[ "$(ODOO_GEVENT_PORT)" != "$(ODOO_PORT)" ] || { printf "$(C_RED)✗ produção: ODOO_GEVENT_PORT tem de ser diferente de ODOO_PORT$(C_RESET)\n"; bad=1; }
+		[ $$bad -eq 0 ] || exit 1
+		[ "$(BIND_ADDRESS)" != "0.0.0.0" ] || printf "$(C_YELL)! produção com BIND_ADDRESS=0.0.0.0: o Odoo fica exposto directamente na rede — recomendado 127.0.0.1 atrás de um reverse proxy com HTTPS$(C_RESET)\n"
+		[ -z "$(AUTO_UPDATE)" ] || printf "$(C_YELL)! produção: AUTO_UPDATE é ignorado (só existe em desenvolvimento)$(C_RESET)\n"
+	fi
 	if [ -n "$(ENTERPRISE_DIR)" ] && [ ! -f "$(ENTERPRISE_ABS)/web_enterprise/__manifest__.py" ]; then
 		printf "$(C_YELL)! ENTERPRISE_DIR=$(ENTERPRISE_DIR) não contém o módulo web_enterprise — confirma o caminho (e a versão) dos addons Enterprise$(C_RESET)\n"
 	fi
@@ -423,31 +511,76 @@ Instalação no ambiente: `make install MODULE=@MODULE@`
 endef
 export SCAFFOLD_README
 
-# odoo.conf — derivado do .env, regenerado em cada make up (não editar)
-define ODOO_CONF_CONTENT
-# GERADO automaticamente pelo make a partir do .env — NÃO editar aqui.
-# Para mudar a configuração: edita o .env e corre `make up`.
-[options]
-admin_passwd = $(call env,ADMIN_PASSWD)
-db_host = db
-db_port = 5432
-db_user = $(call env,POSTGRES_USER)
-db_password = $(call env,POSTGRES_PASSWORD)
-addons_path = $(ADDONS_PATH)
-data_dir = /var/lib/odoo
+# odoo.conf — derivado do .env e regenerado em cada make up / make restart;
+# as opções de config/odoo.local.conf sobrepõem-se (scripts/merge_conf.awk)
+ODOO_LOCAL_CONF = $(ROOT_DIR)/config/odoo.local.conf
+
+# desenvolvimento: um só processo (depurável, com auto-reload), limites largos
+# para operações longas (restores, migrações) e gestor de BDs visível
+define ODOO_CONF_DEV
 workers = 0
 max_cron_threads = 1
-# Atrás de um proxy/túnel HTTPS (ngrok): confiar nos cabeçalhos X-Forwarded-*,
-# para o Odoo ver o pedido como https e com o anfitrião certo. Sem isto as páginas
-# do portal (assinatura do KYC) servidas pelo túnel não funcionam devidamente.
-proxy_mode = True
 limit_time_cpu = 3600
 limit_time_real = 3600
 limit_memory_soft = 2147483648
 limit_memory_hard = 4294967296
 list_db = True
 endef
+
+# produção: vários processos (ODOO_WORKERS), websocket na porta gevent (8072
+# no container), limites que matam pedidos presos e gestor de BDs escondido
+define ODOO_CONF_PROD
+workers = $(ODOO_WORKERS)
+max_cron_threads = 2
+gevent_port = 8072
+limit_time_cpu = 600
+limit_time_real = 1200
+limit_memory_soft = 2147483648
+limit_memory_hard = 2684354560
+list_db = False
+endef
+
+define ODOO_CONF_CONTENT
+# GERADO automaticamente pelo make a partir do .env — NÃO editar aqui.
+# Para mudar uma opção: no .env (e make restart) ou, para fixar um valor à mão
+# ou usar uma opção que o .env não cobre, em config/odoo.local.conf — as
+# opções de lá têm prioridade e o make nunca as apaga.
+# Ambiente: $(if $(PROD),produção,desenvolvimento) (ENVIRONMENT no .env)
+[options]
+admin_passwd = $(call env,ADMIN_PASSWD)
+db_host = $(DB_HOST_EFF)
+db_port = $(DB_PORT_EFF)
+db_user = $(call env,POSTGRES_USER)
+db_password = $(call env,POSTGRES_PASSWORD)
+addons_path = $(ADDONS_PATH)
+data_dir = /var/lib/odoo
+proxy_mode = $(ODOO_PROXY_MODE)
+$(if $(PROD),$(ODOO_CONF_PROD),$(ODOO_CONF_DEV))
+endef
 export ODOO_CONF_CONTENT
+
+# config/odoo.local.conf — criado uma vez pelo init, depois é do utilizador
+define ODOO_LOCAL_CONF_TEMPLATE
+# config/odoo.local.conf — as TUAS opções do odoo.conf. O make nunca altera
+# nem apaga este ficheiro (a pasta config/ não vai para o git).
+#
+# O config/odoo.conf é gerado a partir do .env em cada make up / make restart.
+# Cada opção que escrevas aqui, na secção [options], substitui a gerada com o
+# mesmo nome; as que lá não existam são acrescentadas. Para aplicar: make restart.
+#
+# Exemplos — tira o # para activar:
+[options]
+# workers = 4
+# max_cron_threads = 2
+# limit_time_real = 1800
+# smtp_server = smtp.exemplo.com
+# smtp_port = 587
+# smtp_ssl = starttls
+# smtp_user = odoo@exemplo.com
+# smtp_password = segredo
+# email_from = odoo@exemplo.com
+endef
+export ODOO_LOCAL_CONF_TEMPLATE
 
 # newline literal (para gerar ficheiros multi-linha com foreach)
 define newline
@@ -490,7 +623,10 @@ export LAUNCH_JSON_CONTENT
 
 .PHONY: conf
 conf: init
-	@echo "$$ODOO_CONF_CONTENT" > $(ROOT_DIR)/config/odoo.conf
+	@echo "$$ODOO_CONF_CONTENT" > $(ROOT_DIR)/config/odoo.conf.gerado
+	lc="$(ODOO_LOCAL_CONF)"; [ -f "$$lc" ] || lc=/dev/null
+	awk -f $(ROOT_DIR)/scripts/merge_conf.awk "$$lc" $(ROOT_DIR)/config/odoo.conf.gerado > $(ROOT_DIR)/config/odoo.conf
+	rm -f $(ROOT_DIR)/config/odoo.conf.gerado
 	mkdir -p $(ROOT_DIR)/.vscode
 	# remove a vírgula do último pathMapping (JSON não aceita vírgula final)
 	echo "$$LAUNCH_JSON_CONTENT" | sed -e ':a' -e 'N' -e '$$!ba' -e 's/},\n\]\]/}/' -e 's/\]\]//' > $(ROOT_DIR)/.vscode/launch.json
@@ -544,8 +680,8 @@ ensure-image: guard check-env
 .PHONY: up
 up: guard check-env conf _check-project  ## Sobe o ambiente completo (Odoo + Postgres) — 1ª vez demora
 	@$(MAKE) --no-print-directory build
-	printf "$(C_CYAN)→ a subir o Postgres$(C_RESET)\n"
-	$(COMPOSE) up -d --wait db
+	printf "$(C_CYAN)→ $(if $(DB_EXTERNAL),a ligar ao Postgres em $(DB_EXTERNAL):$(DB_PORT),a subir o Postgres)$(C_RESET)\n"
+	$(DB_START)
 	if ! $(PSQL) -d "$(DB)" -tAc "SELECT 1 FROM information_schema.tables WHERE table_name='ir_module_module'" 2>/dev/null | grep -q 1; then
 		printf "$(C_CYAN)→ BD $(DB) não existe — a inicializar em modo $(EDITION), $(DEMO_LABEL) (demora uns minutos)$(C_RESET)\n"
 		$(RUN_ODOO) odoo -d $(DB) -i $(INIT_MODULES) $(DEMO_FLAG) --stop-after-init --log-level warn
@@ -553,12 +689,25 @@ up: guard check-env conf _check-project  ## Sobe o ambiente completo (Odoo + Pos
 	printf "$(C_CYAN)→ a subir o Odoo$(C_RESET)\n"
 	$(COMPOSE) up -d odoo
 	$(MAKE) --no-print-directory _watch-start
-	printf "\n$(C_GREEN)✓ ambiente pronto$(C_RESET) → $(C_BOLD)http://localhost:$(ODOO_PORT)$(C_RESET)  (Odoo $(ODOO_VERSION) $(EDITION) · BD: $(DB) · login: admin / admin)\n"
+	if [ -n "$(PROD)" ]; then
+		printf "\n$(C_GREEN)✓ produção a correr$(C_RESET) (Odoo $(ODOO_VERSION) $(EDITION) · BD: $(DB) · $(ODOO_WORKERS) workers)\n"
+		printf "  reverse proxy: $(C_BOLD)/$(C_RESET) → $(BIND_ADDRESS):$(ODOO_PORT)   $(C_BOLD)/websocket$(C_RESET) → $(BIND_ADDRESS):$(ODOO_GEVENT_PORT)$(if $(DOCKER_NETWORK), $(C_DIM)(ou na rede $(DOCKER_NETWORK): $(ODOO_ALIAS):8069 e $(ODOO_ALIAS):8072)$(C_RESET),)\n"
+	else
+		printf "\n$(C_GREEN)✓ ambiente pronto$(C_RESET) → $(C_BOLD)http://localhost:$(ODOO_PORT)$(C_RESET)  (Odoo $(ODOO_VERSION) $(EDITION) · BD: $(DB) · login: admin / admin)\n"
+	fi
+
+# recusa comandos só de desenvolvimento quando ENVIRONMENT=prod
+.PHONY: _dev-only
+_dev-only:
+	@if [ -n "$(PROD)" ]; then
+		printf "$(C_RED)✗ não disponível em produção (ENVIRONMENT=prod no .env)$(C_RESET) $(C_DIM)— depuração e actualização automática só em desenvolvimento$(C_RESET)\n"
+		exit 1
+	fi
 
 .PHONY: debug
-debug: guard check-env conf ensure-image _check-project  ## Sobe com debugpy à escuta (attach do VS Code — config "Odoo" — ou do PyCharm — make pycharm)
+debug: guard check-env _dev-only conf ensure-image _check-project  ## Sobe com debugpy à escuta (attach do VS Code — config "Odoo" — ou do PyCharm — make pycharm)
 	@printf "$(C_CYAN)→ a subir em modo debug (debugpy em :$(call env,ODOO_DEBUG_PORT), sem auto-reload)$(C_RESET)\n"
-	$(COMPOSE) up -d --wait db
+	$(DB_START)
 	ODOO_DEBUG=1 ODOO_DEV=qweb,xml $(COMPOSE) -f $(ROOT_DIR)/docker-compose.debug.yml up -d odoo
 	$(MAKE) --no-print-directory _watch-start
 	printf "$(C_GREEN)✓ debugpy à escuta em :$(call env,ODOO_DEBUG_PORT)$(C_RESET) — VS Code: F5 com a config \"Odoo\" · PyCharm: configuração \"Attach to DAP\" (make pycharm mostra os valores)\n"
@@ -595,14 +744,14 @@ restart: guard check-env conf  ## Reinicia o servidor Odoo (aplica mudanças do 
 # container para ver exactamente as mesmas pastas de addons que o servidor.
 .PHONY: _watch-start
 _watch-start:
-	@if [ -n "$(AUTO_UPDATE)" ]; then
+	@if [ -n "$(AUTO_UPDATE)" ] && [ -z "$(PROD)" ]; then
 		$(COMPOSE) exec -T odoo sh -c 'p=$$(cat $(WATCH_PID) 2>/dev/null); [ -n "$$p" ] && kill "$$p" 2>/dev/null; exit 0'
 		$(COMPOSE) exec -d odoo python3 /mnt/scripts/watch_update.py --db "$(DB)" $(AUTO_UPDATE)
 		printf "$(C_CYAN)→ actualização automática activa para: $(C_BOLD)$(AUTO_UPDATE)$(C_RESET) $(C_DIM)(AUTO_UPDATE no .env; registo em make logs)$(C_RESET)\n"
 	fi
 
 .PHONY: watch
-watch: guard check-env  ## Observa módulos e actualiza-os a cada alteração, em primeiro plano (MODULE=a,b; sem MODULE usa AUTO_UPDATE)
+watch: guard check-env _dev-only  ## Observa módulos e actualiza-os a cada alteração, em primeiro plano (MODULE=a,b; sem MODULE usa AUTO_UPDATE)
 	@MODS="$(if $(MODULE),$(MODULE),$(AUTO_UPDATE))"
 	test -n "$$MODS" || { printf "$(C_RED)✗ uso: make watch MODULE=<nome[,nome…]>$(C_RESET) $(C_DIM)(ou define AUTO_UPDATE no .env)$(C_RESET)\n"; exit 1; }
 	$(COMPOSE) ps --status running odoo 2>/dev/null | grep -q odoo || { printf "$(C_RED)✗ o ambiente não está a correr$(C_RESET) — make up primeiro\n"; exit 1; }
@@ -620,11 +769,16 @@ logs: guard init  ## Segue os logs do Odoo (Ctrl-C para sair)
 
 .PHONY: logs-db
 logs-db: guard init  ## Segue os logs do Postgres
-	@$(COMPOSE) logs -f --tail=100 db
+	@if [ -n "$(DB_EXTERNAL)" ]; then
+		printf "$(C_DIM)este ambiente usa o Postgres em $(DB_EXTERNAL) (DB_HOST no .env) — os logs estão onde ele corre (no ambiente que o serve: make logs-db)$(C_RESET)\n"
+		exit 0
+	fi
+	$(COMPOSE) logs -f --tail=100 db
 
 .PHONY: status
 status: guard init  ## Estado do ambiente (versão, BD activa, containers)
 	@printf "$(C_BOLD)Ambiente$(C_RESET)\n"
+	printf "  $(C_DIM)Modo:$(C_RESET)      $(if $(PROD),$(C_BOLD)produção$(C_RESET) $(C_DIM)($(ODOO_WORKERS) workers; websocket em $(BIND_ADDRESS):$(ODOO_GEVENT_PORT))$(C_RESET),desenvolvimento) $(C_DIM)(ENVIRONMENT no .env)$(C_RESET)\n"
 	printf "  $(C_DIM)Odoo:$(C_RESET)      $(ODOO_VERSION) $(EDITION)$(if $(ENTERPRISE_FOUND), $(C_DIM)(web_enterprise em $(patsubst %/web_enterprise/__manifest__.py,%,$(ENTERPRISE_FOUND)))$(C_RESET),)\n"
 	printf "  $(C_DIM)Demo:$(C_RESET)      $(if $(filter 1,$(ODOO_DEMO)),sim,não) $(C_DIM)(ODOO_DEMO — só BDs novas e make install)$(C_RESET)\n"
 	if [ -n "$(AUTO_UPDATE)" ]; then
@@ -636,8 +790,17 @@ status: guard init  ## Estado do ambiente (versão, BD activa, containers)
 	printf "  $(C_DIM)Imagem:$(C_RESET)    $(ODOO_IMAGE) $(C_DIM)(base: $(if $(filter local,$(BASE_IMAGE)),build local a partir da imagem oficial,$(BASE_IMAGE)$(comma) com fallback para build local))$(C_RESET)\n"
 	printf "  $(C_DIM)Projecto:$(C_RESET)  $(PROJECT) $(C_DIM)(pasta: $(ROOT_DIR))$(C_RESET)\n"
 	printf "  $(C_DIM)BD activa:$(C_RESET) $(call env,ODOO_DB)\n"
-	printf "  $(C_DIM)URL:$(C_RESET)       http://localhost:$(ODOO_PORT)\n"
-	printf "  $(C_DIM)Postgres:$(C_RESET)  $(if $(call env,POSTGRES_PORT),localhost:$(call env,POSTGRES_PORT),só na rede Docker — make psql; POSTGRES_PORT no .env para publicar)\n"
+	printf "  $(C_DIM)URL:$(C_RESET)       http://localhost:$(ODOO_PORT) $(C_DIM)(portas publicadas em $(BIND_ADDRESS)$(if $(filter 127.0.0.1,$(BIND_ADDRESS)): só esta máquina,$(if $(filter 0.0.0.0,$(BIND_ADDRESS)): toda a rede — BIND_ADDRESS=127.0.0.1 no .env limita à máquina,)))$(C_RESET)\n"
+	if [ -n "$(DB_EXTERNAL)" ]; then
+		printf "  $(C_DIM)Postgres:$(C_RESET)  de outro sítio: $(DB_EXTERNAL):$(DB_PORT) $(C_DIM)(DB_HOST no .env — este ambiente não tem Postgres próprio)$(C_RESET)\n"
+	else
+		printf "  $(C_DIM)Postgres:$(C_RESET)  próprio, $(DB_ALIAS) $(C_DIM)($(if $(call env,POSTGRES_PORT),publicado em $(BIND_ADDRESS):$(call env,POSTGRES_PORT),só na rede Docker — make psql; POSTGRES_PORT no .env para publicar))$(C_RESET)\n"
+	fi
+	if [ -n "$(DOCKER_NETWORK)" ]; then
+		printf "  $(C_DIM)Rede:$(C_RESET)      $(DOCKER_NETWORK) $(C_DIM)(partilhada) — Odoo como $(ODOO_ALIAS)$(if $(DB_EXTERNAL),, e Postgres como $(DB_ALIAS))$(C_RESET)\n"
+		$(if $(DB_EXTERNAL),,printf "  $(C_DIM)           para outro ambiente usar este Postgres, no .env dele: DOCKER_NETWORK=$(DOCKER_NETWORK) DB_HOST=$(DB_ALIAS) e as mesmas credenciais$(C_RESET)\n")
+	fi
+	printf "  $(C_DIM)odoo.conf:$(C_RESET) gerado do .env$$(grep -qE '^[[:space:]]*[A-Za-z_]+[[:space:]]*[=:]' $(ODOO_LOCAL_CONF) 2>/dev/null && echo ' + as tuas opções em config/odoo.local.conf' || echo ' (sem alterações em config/odoo.local.conf)')\n"
 	printf "\n$(C_BOLD)Pastas de addons$(C_RESET) $(C_DIM)(host → container, pela ordem do addons_path)$(C_RESET)\n"
 	$(if $(ENTERPRISE_DIR),printf "  %s → /mnt/enterprise $(C_DIM)(enterprise)$(C_RESET)\n" "$(ENTERPRISE_DIR)",)
 	for m in $(ADDONS_MAP); do printf "  %s → %s\n" "$${m%%=*}" "$${m#*=}"; done
@@ -649,17 +812,27 @@ status: guard init  ## Estado do ambiente (versão, BD activa, containers)
 
 .PHONY: destroy
 destroy: guard check-env  ## APAGA o ambiente da versão actual: containers + volumes + BDs (confirmação)
-	@read -p "Apagar containers e TODOS os dados (BDs + filestore) do Odoo $(ODOO_VERSION)? [y/N] " c
-	[ "$$c" = "y" ] || { echo "abortado"; exit 1; }
+	@if [ -n "$(DB_EXTERNAL)" ]; then
+		printf "$(C_DIM)nota: as bases de dados vivem no Postgres em $(DB_EXTERNAL) e NÃO são apagadas — só o filestore e os containers deste ambiente$(C_RESET)\n"
+	elif [ -n "$(DOCKER_NETWORK)" ]; then
+		printf "$(C_YELL)! o Postgres deste ambiente pode estar a ser usado por outros ambientes na rede $(DOCKER_NETWORK) (DB_HOST=$(DB_ALIAS)) — também perdem as BDs$(C_RESET)\n"
+	fi
+	if [ -n "$(PROD)" ]; then
+		read -p "PRODUÇÃO: apagar containers e TODOS os dados de $(PROJECT)? Escreve o nome do projecto ($(PROJECT)) para confirmar: " c
+		[ "$$c" = "$(PROJECT)" ] || { echo "abortado"; exit 1; }
+	else
+		read -p "Apagar containers e TODOS os dados (BDs + filestore) do Odoo $(ODOO_VERSION)? [y/N] " c
+		[ "$$c" = "y" ] || { echo "abortado"; exit 1; }
+	fi
 	$(COMPOSE) down -v --remove-orphans
-	printf "$(C_GREEN)✓ ambiente Odoo $(ODOO_VERSION) destruído$(C_RESET) (as outras versões não foram tocadas)\n"
+	printf "$(C_GREEN)✓ ambiente $(PROJECT) destruído$(C_RESET) (os outros ambientes não foram tocados)\n"
 
 # ═════════════════════════════════════════════════════════════════════
 # Backups
 # ═════════════════════════════════════════════════════════════════════
 .PHONY: backup
 backup: guard check-env conf ensure-image  ## Backup da BD em zip formato Odoo (FILESTORE=0 → sem filestore; DB=<nome> outra BD)
-	@$(COMPOSE) up -d --wait db
+	@$(DB_START)
 	DBNAME="$(DB)"
 	if [ "$$($(PSQL) -d postgres -tAc "SELECT 1 FROM pg_database WHERE datname='$$DBNAME'")" != "1" ]; then
 		printf "$(C_RED)✗ a BD $$DBNAME não existe$(C_RESET) (vê as existentes com: make db-list)\n"
@@ -689,8 +862,13 @@ restore: guard check-env conf  ## Restaura um backup (FILE=<.zip|.sql|.dump> [DB
 	SRC="$$(cd "$$(dirname "$(FILE)")" && pwd)/$$(basename "$(FILE)")"
 	DBNAME="$(DB)"
 	printf "$(C_CYAN)→ restore de $(FILE) para a BD $$DBNAME$(C_RESET)\n"
+	$(DB_START)
+	# produção: substituir uma BD existente exige escrever o nome dela
+	if [ -n "$(PROD)" ] && [ "$$($(PSQL) -d postgres -tAc "SELECT 1 FROM pg_database WHERE datname='$$DBNAME'")" = "1" ]; then
+		read -p "PRODUÇÃO: a BD $$DBNAME existe e vai ser SUBSTITUÍDA. Escreve o nome da BD para confirmar: " c
+		[ "$$c" = "$$DBNAME" ] || { echo "abortado"; exit 1; }
+	fi
 	$(COMPOSE) stop odoo 2>/dev/null || true
-	$(COMPOSE) up -d --wait db
 	$(PSQL) -d postgres -q -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname='$$DBNAME' AND pid<>pg_backend_pid();" >/dev/null 2>&1 || true
 	$(PSQL) -d postgres -q -c "DROP DATABASE IF EXISTS \"$$DBNAME\";"
 	$(PSQL) -d postgres -q -c "CREATE DATABASE \"$$DBNAME\" OWNER \"$(PGUSER)\";"
@@ -722,7 +900,7 @@ restore: guard check-env conf  ## Restaura um backup (FILE=<.zip|.sql|.dump> [DB
 		exit 1
 		;;
 	esac
-	if [ "$(NEUTRALIZE)" = "1" ]; then
+	if [ "$(NEUTRALIZE_EFF)" = "1" ]; then
 		printf "$(C_CYAN)→ a neutralizar a BD para dev (crons + email desligados; NEUTRALIZE=0 evita)$(C_RESET)\n"
 		$(PSQL) -d "$$DBNAME" -q -c "UPDATE ir_cron SET active = false;" 2>/dev/null || true
 		$(PSQL) -d "$$DBNAME" -q -c "UPDATE ir_mail_server SET active = false;" 2>/dev/null || true
@@ -752,13 +930,13 @@ _set-env:
 # ═════════════════════════════════════════════════════════════════════
 .PHONY: db-list
 db-list: guard check-env  ## Lista as bases de dados desta versão
-	@$(COMPOSE) up -d --wait db >/dev/null 2>&1 || $(COMPOSE) up -d --wait db
+	@$(DB_START_QUIET)
 	$(PSQL) -d postgres -tAc "SELECT datname FROM pg_database WHERE NOT datistemplate AND datname <> 'postgres' ORDER BY 1"
 
 .PHONY: db-use
 db-use: guard check-env  ## Muda a BD activa (DB=<nome>) sem restaurar nada
 	@test -n "$(DB_FROM_CLI)" || { printf "$(C_RED)✗ uso: make db-use DB=<nome>$(C_RESET)\n"; exit 1; }
-	$(COMPOSE) up -d --wait db
+	$(DB_START)
 	if [ "$$($(PSQL) -d postgres -tAc "SELECT 1 FROM pg_database WHERE datname='$(DB)'")" != "1" ]; then
 		printf "$(C_RED)✗ a BD $(DB) não existe$(C_RESET) (make db-list)\n"
 		exit 1
@@ -770,9 +948,14 @@ db-use: guard check-env  ## Muda a BD activa (DB=<nome>) sem restaurar nada
 .PHONY: db-drop
 db-drop: guard check-env  ## Apaga uma BD e o seu filestore (DB=<nome>) — pede confirmação
 	@test -n "$(DB_FROM_CLI)" || { printf "$(C_RED)✗ uso: make db-drop DB=<nome>$(C_RESET)\n"; exit 1; }
-	read -p "Apagar DEFINITIVAMENTE a base de dados $(DB)? [y/N] " c
-	[ "$$c" = "y" ] || { echo "abortado"; exit 1; }
-	$(COMPOSE) up -d --wait db
+	if [ -n "$(PROD)" ]; then
+		read -p "PRODUÇÃO: apagar DEFINITIVAMENTE a base de dados $(DB)? Escreve o nome da BD para confirmar: " c
+		[ "$$c" = "$(DB)" ] || { echo "abortado"; exit 1; }
+	else
+		read -p "Apagar DEFINITIVAMENTE a base de dados $(DB)? [y/N] " c
+		[ "$$c" = "y" ] || { echo "abortado"; exit 1; }
+	fi
+	$(DB_START)
 	if [ "$(DB)" = "$(call env,ODOO_DB)" ]; then
 		$(COMPOSE) stop odoo 2>/dev/null || true
 		printf "$(C_YELL)! estás a apagar a BD activa — depois corre make up (recria) ou make db-use DB=<outra>$(C_RESET)\n"
@@ -784,11 +967,12 @@ db-drop: guard check-env  ## Apaga uma BD e o seu filestore (DB=<nome>) — pede
 
 .PHONY: psql
 psql: guard check-env  ## Abre um terminal SQL (psql) na BD activa
-	@$(COMPOSE) exec db psql -U $(PGUSER) -d $(DB)
+	@$(DB_START)
+	$(EXEC_DB_TTY) psql -U $(PGUSER) -d $(DB)
 
 .PHONY: neutralize
 neutralize: guard check-env  ## Desliga crons + servidores de email na BD (seguro para cópias de produção)
-	@$(COMPOSE) up -d --wait db
+	@$(DB_START)
 	$(PSQL) -d "$(DB)" -q -c "UPDATE ir_cron SET active = false;" 2>/dev/null || true
 	$(PSQL) -d "$(DB)" -q -c "UPDATE ir_mail_server SET active = false;" 2>/dev/null || true
 	$(PSQL) -d "$(DB)" -q -c "UPDATE fetchmail_server SET active = false;" 2>/dev/null || true
@@ -805,7 +989,7 @@ shell: guard check-env  ## Abre o odoo shell na BD activa (o ambiente tem de est
 install: guard check-env conf  ## Instala módulo(s): MODULE=a,b,c
 	@test -n "$(MODULE)" || { printf "$(C_RED)✗ uso: make install MODULE=<nome[,nome…]>$(C_RESET)\n"; exit 1; }
 	$(MAKE) --no-print-directory ensure-image
-	$(COMPOSE) up -d --wait db
+	$(DB_START)
 	$(RUN_ODOO) odoo -d $(DB) -i $(MODULE) $(DEMO_FLAG) --stop-after-init --log-level info
 	$(COMPOSE) restart odoo 2>/dev/null && $(MAKE) --no-print-directory _watch-start || true
 	printf "$(C_GREEN)✓ módulo(s) $(MODULE) instalado(s) na BD $(DB)$(C_RESET)\n"
@@ -814,7 +998,7 @@ install: guard check-env conf  ## Instala módulo(s): MODULE=a,b,c
 update: guard check-env conf  ## Actualiza módulo(s): MODULE=a,b,c ou MODULE=all
 	@test -n "$(MODULE)" || { printf "$(C_RED)✗ uso: make update MODULE=<nome[,nome…]|all>$(C_RESET)\n"; exit 1; }
 	$(MAKE) --no-print-directory ensure-image
-	$(COMPOSE) up -d --wait db
+	$(DB_START)
 	$(RUN_ODOO) odoo -d $(DB) -u $(MODULE) --stop-after-init --log-level info
 	$(COMPOSE) restart odoo 2>/dev/null && $(MAKE) --no-print-directory _watch-start || true
 	printf "$(C_GREEN)✓ módulo(s) $(MODULE) actualizado(s) na BD $(DB)$(C_RESET)\n"
@@ -1037,6 +1221,15 @@ scaffold: check-env  ## Cria a estrutura de um módulo novo em addons/ (MODULE=n
 .PHONY: migrate
 migrate: guard check-env  ## Migra uma BD para outra versão via OpenUpgrade (DB=<bd> TO=<versão>; SWITCH=1 activa no fim)
 	@test -n "$(TO)" || { printf "$(C_RED)✗ uso: make migrate DB=<bd> TO=<versão>$(C_RESET) $(C_DIM)(ex.: TO=17.0; FROM=<versão> se não for a do .env)$(C_RESET)\n"; exit 1; }
+	# cada passo restaura a BD, com o mesmo nome, no Postgres do ambiente da
+	# versão seguinte; com um Postgres partilhado (DB_HOST) esse é o mesmo
+	# servidor, e o restore apagaria a BD original
+	if [ -n "$(DB_EXTERNAL)" ]; then
+		printf "$(C_RED)✗ make migrate não funciona com um Postgres partilhado (DB_HOST=$(DB_EXTERNAL) no .env)$(C_RESET)\n"
+		printf "$(C_DIM)  a migração restaura a BD com o mesmo nome no ambiente da versão seguinte, o que no mesmo servidor apagaria a original.$(C_RESET)\n"
+		printf "$(C_DIM)  Faz a migração num clone com Postgres próprio (DB_HOST vazio) e depois make backup lá / make restore aqui.$(C_RESET)\n"
+		exit 1
+	fi
 	FROM="$(if $(FROM),$(FROM),$(ODOO_VERSION))"
 	DBNAME="$(DB)"
 	for v in "$$FROM" "$(TO)"; do
@@ -1084,7 +1277,7 @@ migrate: guard check-env  ## Migra uma BD para outra versão via OpenUpgrade (DB
 .PHONY: _migrate-step
 _migrate-step: guard
 	@printf "$(C_CYAN)→ odoo $(ODOO_VERSION): -u all com OpenUpgrade em $(DB) (demora; log: $(LOG))$(C_RESET)\n"
-	$(COMPOSE) up -d --wait db
+	$(DB_START)
 	$(COMPOSE) run --rm -T --no-deps -v "$(OU)":/mnt/openupgrade:ro odoo \
 		odoo -d "$(DB)" \
 			--addons-path=/mnt/openupgrade$(ADDONS_PATH_CE) \
@@ -1130,8 +1323,8 @@ migrate-odoo: guard check-env  ## Upgrade da BD pelo serviço oficial upgrade.od
 	$(MAKE) --no-print-directory ensure-image
 	printf "$(C_CYAN)→ serviço oficial de upgrade (upgrade.odoo.com), modo $(MODE): $(DB) → $(TO)$(C_RESET)\n"
 	printf "$(C_DIM)  requer subscrição Enterprise válida; a BD é enviada para a Odoo — segue as mensagens do script$(C_RESET)\n"
-	$(COMPOSE) up -d --wait db
+	$(DB_START)
 	$(COMPOSE) run --rm --no-deps \
-		-e PGHOST=db -e PGUSER=$(PGUSER) -e PGPASSWORD="$(call env,POSTGRES_PASSWORD)" \
+		-e PGHOST=$(DB_HOST_EFF) -e PGPORT=$(DB_PORT_EFF) -e PGUSER=$(PGUSER) -e PGPASSWORD="$(call env,POSTGRES_PASSWORD)" \
 		odoo bash -c 'python3 <(curl -sS https://upgrade.odoo.com/upgrade) $(MODE) -d "$(DB)" -t $(TO)'
 	printf "$(C_DIM)  a BD actualizada fica neste Postgres (ambiente $(ODOO_VERSION)); para a usar na $(TO): make backup DB=<nome-devolvido>, depois no .env ODOO_VERSION=$(TO) → make restore FILE=…$(C_RESET)\n"

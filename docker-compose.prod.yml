@@ -1,0 +1,17 @@
+# Incluído automaticamente pelo Makefile quando ENVIRONMENT=prod no .env.
+#
+# Com workers > 0 (produção) o Odoo serve o websocket (/websocket — chat,
+# notificações em tempo real) num processo à parte, na porta gevent 8072. O
+# reverse proxy encaminha /websocket para ODOO_GEVENT_PORT e o resto para
+# ODOO_PORT. BIND_ADDRESS=127.0.0.1 (recomendado) → só o proxy na própria
+# máquina lhes chega.
+services:
+  odoo:
+    ports:
+      - "${BIND_ADDRESS:-0.0.0.0}:${ODOO_GEVENT_PORT:-8072}:8072"
+    # logs do Odoo com rotação, para não encherem o disco do servidor
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"

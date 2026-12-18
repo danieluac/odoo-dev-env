@@ -1,0 +1,36 @@
+# O PostgreSQL deste ambiente. Incluído automaticamente pelo Makefile, excepto
+# quando DB_HOST está definido no .env (o Odoo usa então o Postgres de outro
+# ambiente, de outra máquina ou instalado no host — e este serviço não existe).
+#
+# O volume pgdata é por projecto (<projecto>_pgdata): os dados não mudam de
+# sítio por este serviço viver neste ficheiro.
+services:
+  db:
+    # postgres + extensão pgvector (inofensiva em Community, necessária p/ IA)
+    image: pgvector/pgvector:pg${POSTGRES_VERSION:?define POSTGRES_VERSION no .env — corre `make init`}
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?define POSTGRES_USER no .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?define POSTGRES_PASSWORD no .env}
+      POSTGRES_DB: postgres
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -q"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+    networks:
+      default:
+        # nome único (<projecto>-db): é por ele que o Odoo se liga, e não por
+        # "db", que noutra rede partilhada poderia ser o Postgres de outro ambiente
+        aliases:
+          - "${DB_ALIAS:?corre via make (make up)}"
+
+  odoo:
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  pgdata:

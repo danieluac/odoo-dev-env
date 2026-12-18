@@ -162,9 +162,21 @@ mesmo tempo**, usa dois clones (§8).
 | `ODOO_DEBUG_PORT` | `5678` | Depurador Python (debugpy). Só é publicada pelo `make debug`; o `make up` não a abre. |
 | `POSTGRES_PORT` | vazio | Acesso ao PostgreSQL a partir do host (DBeaver, pgAdmin, `psql` local…). Vazio = **não publicado** — o Odoo fala com a base de dados pela rede interna do Docker, e tu usas `make psql`. Define p.ex. `POSTGRES_PORT=5432` para publicar; depois `make up`. |
 
-Dentro da rede Docker o PostgreSQL está sempre em `db:5432`; essas portas só
-dizem respeito ao que fica acessível na tua máquina. Se tiveres mais do que
-um ambiente a correr (§8), cada um precisa dos seus valores.
+Dentro da rede Docker o PostgreSQL está sempre na porta 5432; essas portas
+só dizem respeito ao que fica acessível na tua máquina. Se tiveres mais do
+que um ambiente a correr (§8), cada um precisa dos seus valores.
+
+**Só na máquina, ou na rede toda.** `BIND_ADDRESS` decide em que endereço
+essas portas ficam publicadas:
+
+| `BIND_ADDRESS` | Quem chega ao Odoo e ao Postgres |
+|---|---|
+| `127.0.0.1` (por omissão num `.env` novo) | Só a própria máquina: o browser, um reverse proxy ou um túnel (ngrok…) nela |
+| `0.0.0.0` (o comportamento antigo, num `.env` sem a variável) | Qualquer computador da rede, p.ex. para testar no telemóvel |
+
+Em Linux as portas publicadas pelo Docker passam por cima da firewall
+(`ufw`), por isso `127.0.0.1` é a forma fiável de não as expor. Vale para
+todas as portas: Odoo, debugpy, PostgreSQL e, em produção, o websocket.
 
 ## 5. Backups
 
@@ -466,6 +478,32 @@ instalados com `make install`; não altera uma base de dados já existente nem
 as restauradas de backup. Para mudar de ideias numa BD já criada, o mais
 simples é criar outra: `make db-use DB=nova` seguido de `make up`.
 
+### Personalizar o `odoo.conf`
+
+O `config/odoo.conf` é gerado a partir do `.env` em cada `make up` e
+`make restart`, por isso não vale a pena editá-lo. Para fixar uma opção à
+mão, ou usar uma que o `.env` não cobre (servidor de email, limites, número
+de workers…), usa o **`config/odoo.local.conf`**:
+
+```ini
+[options]
+workers = 4
+smtp_server = smtp.exemplo.com
+smtp_port = 587
+```
+
+- É criado pelo `make` uma vez, com exemplos comentados, e **nunca mais é
+  alterado nem apagado** (a pasta `config/` não vai para o git).
+- Cada opção que lá escreves **substitui** a gerada com o mesmo nome; as que
+  não existem no gerado são acrescentadas. No `odoo.conf` final as opções
+  substituídas ficam comentadas, para se ver de onde veio cada valor.
+- Depois de o alterares: `make restart`. O `make status` indica se há
+  opções tuas em uso.
+
+Funciona igual em desenvolvimento e em produção, e é o sítio certo para
+segredos do servidor (password do SMTP, por exemplo), que assim não passam
+pelo git.
+
 ## 8. Vários ambientes em simultâneo
 
 Cada ambiente é um **projecto Docker** chamado `odoo-<versão>[-<INSTANCE>]`,
@@ -489,6 +527,50 @@ ambiente nunca toca no outro. A imagem final também é por projecto
 (`odoo-custom:<versão>[-<INSTANCE>]`): cada clone leva as bibliotecas Python
 dos seus próprios repositórios de módulos, sem interferir com o outro. Só a
 imagem base, igual para todos, é partilhada.
+
+### Rede partilhada e o mesmo PostgreSQL para dois ambientes
+
+Por omissão cada ambiente vive na sua rede Docker, isolado. Com
+`DOCKER_NETWORK` no `.env`, o ambiente liga-se também a uma **rede
+partilhada** (o `make` cria-a na primeira vez), onde cada container tem um
+nome único:
+
+| Container | Nome na rede partilhada |
+|---|---|
+| Odoo | `odoo-<versão>[-<INSTANCE>]`, ex.: `odoo-18-0-cliente-a` |
+| PostgreSQL | `odoo-<versão>[-<INSTANCE>]-db`, ex.: `odoo-18-0-cliente-a-db` |
+
+Assim, outros containers na mesma rede chegam ao Odoo pelo nome, por
+exemplo um reverse proxy (nginx, traefik, caddy), e um ambiente pode usar o
+**PostgreSQL de outro**, em vez de ter o seu:
+
+| | Ambiente A (tem o Postgres) | Ambiente B (usa o de A) |
+|---|---|---|
+| Rede | `DOCKER_NETWORK=odoo-net` | `DOCKER_NETWORK=odoo-net` |
+| Postgres | `DB_HOST=` (vazio: próprio) | `DB_HOST=odoo-18-0-cliente-a-db` |
+| Credenciais | `POSTGRES_USER` / `POSTGRES_PASSWORD` | as mesmas de A |
+| Versão do Postgres | `POSTGRES_VERSION` | a mesma de A |
+| Base de dados | `ODOO_DB=cliente_a` | `ODOO_DB=cliente_b` — tem de ser outra |
+
+O `make status` de A mostra o nome exacto a pôr em `DB_HOST`. B não tem
+container de PostgreSQL; o `make psql`, `backup`, `restore`, `db-list` e os
+outros comandos de bases de dados funcionam na mesma, através de um cliente
+PostgreSQL da mesma versão que o `make` arranca só para isso. A versão do
+Postgres tem de servir às duas versões do Odoo (p.ex. 16 para um Odoo 16 e
+um 18).
+
+`DB_HOST` também serve para um PostgreSQL noutra máquina (o nome ou IP dela,
+com `DB_PORT`) ou instalado na própria máquina fora do Docker
+(`DB_HOST=host.docker.internal`).
+
+> **Cuidados com o Postgres partilhado**
+> - O `make destroy` de A apaga as BDs de B também; o de B só apaga o
+>   filestore e os containers de B.
+> - O `make db-list` de B mostra todas as BDs do servidor, incluindo as de A.
+> - O `make migrate` não está disponível em B: cada passo restaura a BD com
+>   o mesmo nome no ambiente da versão seguinte, o que no mesmo servidor
+>   apagaria a original. Migra num clone com Postgres próprio e depois faz
+>   `make backup` lá e `make restore` aqui.
 
 ## 9. Migrar de versão (ex.: 16 → 17 → 18)
 
@@ -612,7 +694,14 @@ oficial, por isso o mesmo código serve para os três caminhos.
 | `ODOO_PORT` | `8069` | Porta HTTP → http://localhost:`porta` |
 | `ODOO_DEBUG_PORT` | `5678` | Porta do debugpy (publicada só pelo `make debug`) |
 | `POSTGRES_PORT` | vazio | Porta do PostgreSQL no host (vazio = não publicado) |
+| `BIND_ADDRESS` | `127.0.0.1` (sem a variável: `0.0.0.0`) | Endereço onde as portas ficam publicadas: só a máquina ou toda a rede (§4) |
 | `INSTANCE` | vazio | Identificador do ambiente; obrigatório para dois clones da mesma versão (§8) |
+| `ENVIRONMENT` | `dev` | `prod` = modo de produção (§12) |
+| `ODOO_WORKERS` | vazio → 2 × CPUs + 1 | Produção: número de processos do Odoo (§12) |
+| `ODOO_GEVENT_PORT` | `8072` | Produção: porta do websocket, para o reverse proxy (§12) |
+| `DOCKER_NETWORK` | vazio | Rede Docker partilhada com outros ambientes ou containers (§8) |
+| `DB_HOST` / `DB_PORT` | vazio / `5432` | PostgreSQL de outro sítio em vez de um próprio (§8) |
+| `ODOO_PROXY_MODE` | `1` | Confiar nos cabeçalhos `X-Forwarded-*` de um proxy ou túnel HTTPS; em produção sempre ligado |
 | `ODOO_DB` | `odoo` | BD activa (actualizada pelo `make restore`/`db-use`) |
 | `POSTGRES_USER` / `POSTGRES_PASSWORD` | `odoo`/`odoo` | Credenciais do PostgreSQL |
 | `ADMIN_PASSWD` | `admin` | Master password do gestor de BDs do Odoo |
@@ -633,7 +722,8 @@ oficial, por isso o mesmo código serve para os três caminhos.
 O `.env` nunca é regenerado — é teu. A precedência é simples: **tudo vem do
 `.env`**; os únicos "parâmetros" de linha de comando são os argumentos por
 operação (`DB=`, `FILE=`, `MODULE=`, `FILESTORE=`, `NEUTRALIZE=`, `TO=`…) e
-o `ODOO_VERSION=` do primeiro arranque, que é gravado no `.env`.
+o `ODOO_VERSION=` do primeiro arranque, que é gravado no `.env`. As opções do
+`odoo.conf` que queiras fixar à mão vão para `config/odoo.local.conf` (§7).
 
 ## 11. Perguntas frequentes
 
@@ -669,13 +759,57 @@ experimenta outra data em `DEBIAN_SNAPSHOT` no `.env`.
 no `.env` (§4) e corre `make up`; liga a `localhost:<porta>` com as
 credenciais `POSTGRES_USER`/`POSTGRES_PASSWORD`.
 
-## 12. Notas de segurança
+## 12. Segurança e produção
 
-Este setup é para **desenvolvimento**: credenciais por omissão fracas,
-tuning do PostgreSQL sem durabilidade em crash (`PG_TUNING=1`) e
-`list_db = True`. Se o ambiente ficar acessível fora da tua máquina, muda as
-credenciais no `.env` e não publiques `POSTGRES_PORT` — e nunca uses este
-compose em produção.
+Por omissão o setup está pensado para **desenvolvimento**: credenciais
+fracas, tuning do PostgreSQL sem durabilidade em crash (`PG_TUNING=1`),
+gestor de bases de dados visível (`list_db = True`) e um só processo. Se o
+ambiente ficar acessível fora da tua máquina, mantém `BIND_ADDRESS=127.0.0.1`
+(§4), muda as credenciais e não publiques `POSTGRES_PORT`.
+
+### Modo de produção
+
+Para correr um servidor de produção com o mesmo setup, no `.env`:
+
+```ini
+ENVIRONMENT=prod
+ADMIN_PASSWD=<password forte>
+POSTGRES_PASSWORD=<password forte>
+PG_TUNING=0
+BIND_ADDRESS=127.0.0.1
+```
+
+O que muda:
+
+| | Desenvolvimento | Produção |
+|---|---|---|
+| Processos | 1 (`workers = 0`) | `ODOO_WORKERS` (vazio = 2 × CPUs + 1) |
+| Websocket (chat, notificações) | na porta do Odoo | porta à parte, `ODOO_GEVENT_PORT` (8072) |
+| Gestor de bases de dados | visível | escondido (`list_db = False`) |
+| Limites por pedido | largos (1 h) | 10 min de CPU, 20 min no total, ~2,5 GB de memória |
+| Modo dev, `make debug`, `make watch`, `AUTO_UPDATE` | sim | não |
+| `make restore` | neutraliza crons e email | **não** neutraliza (`NEUTRALIZE=1` força) |
+| Substituir ou apagar dados (`restore` sobre uma BD existente, `db-drop`, `destroy`) | confirma com `y` | pede o nome por extenso |
+| Logs do Odoo | sem limite | com rotação (5 × 50 MB) |
+
+O `make` recusa arrancar em produção com as passwords de fábrica, com
+`PG_TUNING=1` ou com `ODOO_DEMO=1`, e avisa se as portas estiverem expostas
+na rede (`BIND_ADDRESS=0.0.0.0`).
+
+**Reverse proxy com HTTPS.** Em produção o Odoo deve ficar atrás de um
+reverse proxy (nginx, caddy, traefik) que trata do HTTPS e encaminha:
+
+- `/websocket` → `127.0.0.1:ODOO_GEVENT_PORT` (8072)
+- tudo o resto → `127.0.0.1:ODOO_PORT` (8069)
+
+Se o proxy correr ele próprio num container, liga-o à rede partilhada
+(`DOCKER_NETWORK`, §8) e aponta para `odoo-<versão>[-<INSTANCE>]:8069` e
+`:8072`, sem passar pela máquina. O `proxy_mode` fica sempre ligado em
+produção, para o Odoo usar os cabeçalhos `X-Forwarded-*` do proxy.
+
+Valores que o `.env` não cobre (servidor de email, limites diferentes,
+workers fixos) vão para `config/odoo.local.conf` (§7). Faz backups regulares
+(`make backup`, por exemplo num cron da máquina) para fora do servidor.
 
 ## 13. Contribuir
 
