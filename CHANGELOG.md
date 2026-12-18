@@ -5,6 +5,42 @@ versão é o do **setup** (não o do Odoo). Cada release tem a tag `v<versão>`
 (ex.: `v1.0.0`) e publica as imagens base de todas as versões do Odoo
 suportadas. Ver a secção "Releases" do `CONTRIBUTING.md`.
 
+## Não lançado
+
+### Produção
+
+- Modo de produção: `ENVIRONMENT=prod` no `.env` gera um `odoo.conf` de
+  produção (`workers` = `ODOO_WORKERS` ou 2 × CPUs + 1, websocket na porta
+  gevent `ODOO_GEVENT_PORT`, `list_db = False`, limites de tempo e memória
+  por pedido), publica a porta do websocket para o reverse proxy, roda os
+  logs do Odoo e desliga o modo dev, o `make debug`, o `make watch` e o
+  `AUTO_UPDATE`. O `make restore` deixa de neutralizar por omissão e o que
+  substitui ou apaga dados (`restore` sobre uma BD existente, `db-drop`,
+  `destroy`) pede o nome por extenso. O `make` recusa arrancar em produção
+  com as passwords de fábrica, `PG_TUNING=1` ou `ODOO_DEMO=1`.
+- `config/odoo.local.conf`: opções do `odoo.conf` fixadas à mão. Criado uma
+  vez com exemplos, nunca alterado pelo `make`; cada opção lá escrita
+  substitui a gerada a partir do `.env` (`scripts/merge_conf.awk`).
+- `proxy_mode` passa a ser configurável (`ODOO_PROXY_MODE`, ligado por
+  omissão; sempre ligado em produção).
+
+### Portas e rede
+
+- `BIND_ADDRESS`: endereço onde as portas ficam publicadas. `127.0.0.1` (o
+  valor de um `.env` novo) limita o Odoo, o debugpy, o PostgreSQL e o
+  websocket à própria máquina; um `.env` sem a variável mantém `0.0.0.0`.
+- `DOCKER_NETWORK`: rede Docker partilhada, criada pelo `make` se não
+  existir, onde o Odoo e o PostgreSQL de cada ambiente têm nomes únicos
+  (`odoo-<versão>[-<INSTANCE>]` e `…-db`), para um reverse proxy noutro
+  container ou outros ambientes.
+- `DB_HOST` / `DB_PORT`: usar o PostgreSQL de outro ambiente, de outra
+  máquina ou do próprio host em vez de um próprio. Os comandos de bases de
+  dados funcionam na mesma, com um cliente PostgreSQL descartável da mesma
+  versão. O `make migrate` recusa este modo, porque apagaria a BD original.
+- O PostgreSQL passou para `docker-compose.db.yml` e o Odoo liga-se a ele
+  pelo nome `<projecto>-db` em vez de `db`; o volume de dados mantém o mesmo
+  nome, por isso as bases de dados existentes não mudam.
+
 ## 1.1.0 — 2026-11-18
 
 ### Módulos

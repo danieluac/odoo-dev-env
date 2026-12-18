@@ -1,0 +1,11 @@
+# Incluído automaticamente pelo Makefile quando este ambiente tem Postgres
+# próprio E DOCKER_NETWORK está definido: o Postgres entra também na rede
+# partilhada com o nome <projecto>-db, para que outros ambientes o possam usar
+# (no .env deles: DB_HOST=<projecto>-db e o mesmo DOCKER_NETWORK).
+# Não publica nenhuma porta na máquina.
+services:
+  db:
+    networks:
+      shared:
+        aliases:
+          - "${DB_ALIAS:?corre via make (make up)}"

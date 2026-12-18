@@ -1,0 +1,20 @@
+# Incluído automaticamente pelo Makefile quando DOCKER_NETWORK está definido
+# no .env: liga o Odoo a uma rede Docker partilhada (criada pelo make se não
+# existir), onde outros containers o encontram pelo nome <projecto>
+# (ex.: odoo-18-0-cliente-a), e onde ele encontra o Postgres de outro
+# ambiente pelo nome <projecto>-db.
+#
+# Usos típicos: um reverse proxy (nginx, traefik, caddy) noutro container a
+# servir o Odoo; dois ambientes Odoo a usar o mesmo Postgres (DB_HOST).
+services:
+  odoo:
+    networks:
+      default:
+      shared:
+        aliases:
+          - "${ODOO_ALIAS:?corre via make (make up)}"
+
+networks:
+  shared:
+    name: ${DOCKER_NETWORK:?define DOCKER_NETWORK no .env}
+    external: true
